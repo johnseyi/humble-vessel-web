@@ -1,166 +1,149 @@
-// lib/wp-intents.ts
-const WP_URL = process.env.WP_URL!;
-const WP_USER = process.env.WP_BASIC_USER || "";
-const WP_PASS_RAW = process.env.WP_BASIC_PASS || "";
+// WordPress storage for donation records. All donation reads and writes go through this file.
+import { wordpressConfig } from "./config";
+import { PublicError, logEvent, storageUnavailable } from "./errors";
 
-// If you ever change the CPT slug, you can set this.
-// Default keeps your current endpoint.
-const WP_INTENTS_ENDPOINT =
-  process.env.WP_DONATION_INTENTS_ENDPOINT || "/wp-json/wp/v2/donation-intents";
-
-function requireCreds() {
-  if (!WP_URL) throw new Error("WP_URL missing");
-  if (!WP_USER || !WP_PASS_RAW) {
-    throw new Error("WordPress Application Password creds missing");
-  }
-}
-
-/**
- * WordPress Application Passwords are often shown with spaces (e.g. "abcd efgh ...").
- * Normalize by removing whitespace to avoid copy/paste issues.
- */
-function getBasicAuthHeader() {
-  const pass = WP_PASS_RAW.replace(/\s+/g, "").trim();
-  const user = WP_USER.trim();
-
-  const basic = Buffer.from(`${user}:${pass}`).toString("base64");
-  return `Basic ${basic}`;
-}
-
-async function wpJson(path: string, init?: RequestInit) {
-  requireCreds();
-
-  const res = await fetch(`${WP_URL}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: getBasicAuthHeader(),
-      ...(init?.headers || {}),
-    },
-    cache: "no-store",
-  });
-
-  const text = await res.text();
-
-  // Try parse JSON for better error surfacing
-  let data: any = null;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    data = null;
-  }
-
-  if (!res.ok) {
-    // Surface full error to server logs AND caller
-    console.error("WP error", {
-      status: res.status,
-      path,
-      response: data || text,
-    });
-
-    // Prefer WP's message if present
-    const msg =
-      data?.message ||
-      data?.error ||
-      (typeof text === "string" ? text : `WP ${res.status}`);
-
-    throw new Error(`WP ${res.status}: ${msg}`);
-  }
-
-  return data ?? JSON.parse(text);
-}
-
-export type IntentPayload = {
-  title?: string;
-  amount: number;
-  currency: string;
-  method: "mobile_money" | "swift";
-  status: "pending" | "initiated" | "succeeded" | "failed" | "issued_instructions";
-  reference?: string;
-  phone?: string;
-  network?: "mtn" | "airtel";
-  locale?: "en" | "lg";
-  client_ip?: string;
-  notes?: string;
-
-  // allow extra meta keys without TS-ignore everywhere
-  [key: string]: any;
+export type IntentItem = {
+  id: number;
+  date?: string;
+  modified?: string;
+  title?: { rendered: string };
+  meta?: Record<string, any>;
 };
 
-export async function createDonationIntent(p: IntentPayload) {
-  const title = p.title || `${p.method.toUpperCase()} ${p.currency} ${p.amount}`;
+export const DONATION_STATUSES = [
+  "pending",
+  "initiated",
+  "issued_instructions",
+  "succeeded",
+  "failed",
+] as const;
 
-  // ✅ include any extra fields passed in (donor_email, donor_name, recurring_cadence, etc.)
-  const {
-    title: _t,
-    amount,
-    currency,
-    method,
-    status,
-    reference,
-    phone,
-    network,
-    locale,
-    client_ip,
-    notes,
-    ...extraMeta
-  } = p;
+const REQUEST_TIMEOUT_MS = 10_000;
 
-  const body = {
-    title,
-    status: "publish",
-    meta: {
-      amount,
-      currency,
-      method,
-      status,
-      reference: reference || "",
-      phone: phone || "",
-      network: network || "",
-      locale: locale || "en",
-      client_ip: client_ip || "",
-      notes: notes || "",
-
-      // ✅ extra meta (donor_email, donor_name, recurring_cadence, merchant_code, etc.)
-      ...extraMeta,
-    },
-  };
-
-  return wpJson(WP_INTENTS_ENDPOINT, {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
+/** A write whose outcome is unknown: WordPress may have stored it, or may still do so. */
+export class UnsettledWriteError extends PublicError {
+  constructor() {
+    const { status, code, message } = storageUnavailable();
+    super(status, code, message);
+  }
 }
 
-export async function updateDonationIntent(id: number, patch: Partial<IntentPayload>) {
-  const meta: any = {};
+export async function wpFetch(path: string, init: RequestInit = {}) {
+  const config = wordpressConfig();
+  let res: Response;
+  let data: any;
+  try {
+    res = await fetch(`${config.baseUrl}${path}`, {
+      ...init,
+      headers: { "Content-Type": "application/json", Authorization: config.authorization },
+      cache: "no-store",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    data = await res.json();
+  } catch {
+    // Network failure, timeout, or a page that is not JSON.
+    logEvent("wordpress_unreachable");
+    throw init.method ? new UnsettledWriteError() : storageUnavailable();
+  }
+  if (!res.ok) {
+    logEvent("wordpress_error", { status: res.status });
+    throw storageUnavailable();
+  }
+  return { data, headers: res.headers };
+}
 
-  // copy known keys
-  [
-    "amount",
-    "currency",
-    "method",
-    "status",
-    "reference",
-    "phone",
-    "network",
-    "locale",
-    "client_ip",
-    "notes",
-  ].forEach((k) => {
-    const v = (patch as any)[k];
-    if (v !== undefined) meta[k] = v;
-  });
+const wpRequest = (path: string, init?: RequestInit) => wpFetch(`${wordpressConfig().intentsPath}${path}`, init);
 
-  // ✅ also include any extra keys in patch
-  Object.keys(patch || {}).forEach((k) => {
-    if (meta[k] !== undefined) return;
-    const v = (patch as any)[k];
-    if (v !== undefined) meta[k] = v;
-  });
+const isIntent = (value: any): value is IntentItem => Number.isInteger(value?.id) && value.id > 0;
 
-  return wpJson(`${WP_INTENTS_ENDPOINT}/${id}`, {
+/** WordPress ignores fields it does not know, so confirm the record was really stored. */
+function confirmStored(data: any, meta: Record<string, unknown>): IntentItem {
+  const stored = data?.meta || {};
+  const dropped = Object.entries(meta).some(([key, value]) => value && !stored[key]);
+  if (!isIntent(data) || dropped || (meta.reference && stored.reference !== meta.reference)) {
+    logEvent("wordpress_record_not_confirmed");
+    throw storageUnavailable();
+  }
+  return data;
+}
+
+/** Text is accepted whether WordPress registered a field as text or as a number. The reverse is not. */
+const asText = (meta: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(meta).map(([key, value]) => [key, String(value ?? "")]));
+
+/** New records are private, so WordPress never shows them to visitors. */
+export async function createIntent(title: string, meta: Record<string, unknown>): Promise<IntentItem> {
+  const { data } = await wpRequest("", {
     method: "POST",
-    body: JSON.stringify({ meta }),
+    body: JSON.stringify({ title, status: "private", meta: asText(meta) }),
   });
+  return confirmStored(data, meta);
+}
+
+export async function getIntent(id: number): Promise<IntentItem> {
+  const { data } = await wpRequest(`/${id}`);
+  if (!isIntent(data)) throw storageUnavailable();
+  return data;
+}
+
+export async function updateIntentMeta(id: number, meta: Record<string, unknown>): Promise<IntentItem> {
+  const { data } = await wpRequest(`/${id}`, { method: "POST", body: JSON.stringify({ meta: asText(meta) }) });
+  return confirmStored(data, meta);
+}
+
+/** Older records are published and newer ones are private. Staff and lookups need both. */
+const ANY_STATUS = "status=publish,private";
+
+async function listMatching(query: string): Promise<IntentItem[]> {
+  const { data } = await wpRequest(`?${ANY_STATUS}&${query}`);
+  if (!Array.isArray(data)) throw storageUnavailable();
+  return data.filter(isIntent).sort((a, b) => a.id - b.id);
+}
+
+/** Finds the oldest record whose stored reference matches exactly. */
+export async function findIntentByReference(reference: string): Promise<IntentItem | null> {
+  const items = await listMatching(`hv_reference=${encodeURIComponent(reference)}&per_page=20`);
+  // Without the plugin WordPress ignores the filter, which must not be mistaken for "no record".
+  if (items.some((item) => String(item.meta?.reference).toLowerCase() !== reference.toLowerCase())) {
+    logEvent("wordpress_filter_unavailable");
+    throw storageUnavailable();
+  }
+  return items.find((item) => item.meta?.reference === reference) || null;
+}
+
+/** Finds a record that was created but interrupted before its details were saved. */
+export async function findInterruptedIntent(title: string, reference: string): Promise<IntentItem | null> {
+  const items = await listMatching(`search=${encodeURIComponent(reference)}&per_page=20`);
+  return items.find((item) => item.title?.rendered === title) || null;
+}
+
+/** Other donations already matched to the same bank transaction. */
+export async function findOthersWithBankReference(id: number, bankReference: string) {
+  const items = await listMatching(`hv_bank_tx_ref=${encodeURIComponent(bankReference)}&per_page=20`);
+  return items.filter((item) => item.id !== id);
+}
+
+export async function listIntents(params: {
+  method?: string;
+  status?: string;
+  search?: string;
+  perPage: number;
+  page: number;
+}) {
+  const q = new URLSearchParams({
+    _fields: "id,date,modified,title,meta,link",
+    per_page: String(params.perPage),
+    page: String(params.page),
+  });
+  if (params.search) q.set("search", params.search);
+  if (params.method) q.set("hv_method", params.method);
+  if (params.status) q.set("hv_status", params.status);
+
+  const { data, headers } = await wpRequest(`?${ANY_STATUS}&${q}`);
+  if (!Array.isArray(data)) throw storageUnavailable();
+  return {
+    items: data as IntentItem[],
+    total: Number(headers.get("X-WP-Total") || 0),
+    totalPages: Number(headers.get("X-WP-TotalPages") || 0),
+  };
 }

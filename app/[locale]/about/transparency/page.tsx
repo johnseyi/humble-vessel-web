@@ -64,7 +64,7 @@ export default async function TransparencyPage({
             "If you have admin permissions, you can download a raw CSV from our reconcile system.",
           downloadBtn: "Download CSV",
           help:
-            "To enable downloads, visit /admin/reconcile once with ?token=YOUR_TOKEN. Then return here to export.",
+            "To enable downloads, sign in at /admin/reconcile. Then return here to export.",
         };
 
   // Public page uses placeholders for now. Replace with real aggregates later if needed.

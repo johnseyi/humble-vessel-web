@@ -2,14 +2,14 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 import { NextResponse } from "next/server";
+import { PublicError, errorResponse, notConfigured } from "@/lib/errors";
 
 export async function POST(req: Request) {
   try {
     const body = await req.json();
 
-    const wpBase =
-      process.env.WP_URL?.replace(/\/$/, "") ||
-      "https://cms.humblevesselfoundationandclinic.org";
+    const wpBase = process.env.WP_URL?.replace(/\/$/, "");
+    if (!wpBase) throw notConfigured();
 
     const url = `${wpBase}/wp-json/hv/v1/volunteer`;
 
@@ -32,22 +32,13 @@ export async function POST(req: Request) {
     const data = await res.json().catch(() => null);
 
     if (!res.ok || !data?.ok) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error: data?.error || `WP error ${res.status}`,
-        },
-        { status: 500 }
-      );
+      throw new PublicError(502, "not_submitted", "We could not submit your application. Please try again later.");
     }
 
     // You can also trigger a separate thank-you email here if you like
 
     return NextResponse.json({ ok: true });
-  } catch (e: any) {
-    return NextResponse.json(
-      { ok: false, error: e?.message || "Unknown error" },
-      { status: 500 }
-    );
+  } catch (error) {
+    return errorResponse(error);
   }
 }

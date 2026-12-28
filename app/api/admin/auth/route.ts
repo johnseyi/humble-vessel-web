@@ -1,57 +1,58 @@
-// app/api/admin/auth/route.ts
 import { NextResponse } from "next/server";
+import { ADMIN_COOKIE, tokenAllows } from "@/lib/admin-auth";
+import { PublicError, errorResponse } from "@/lib/errors";
+import { clientIp, enforceLimit } from "@/lib/ratelimit";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
+const DEFAULT_PATH = "/en/admin/reconcile";
+
+function signIn(req: Request, token: string, redirectTo: string) {
+  enforceLimit("signIn", clientIp(req));
+  if (!token) throw new PublicError(400, "invalid_input", "An access token is required.");
+
+  // Only return to a page on this site.
+  const { origin } = new URL(req.url);
+  let target = new URL(DEFAULT_PATH, origin);
+  try {
+    const requested = new URL(redirectTo, origin);
+    if (requested.origin === origin) target = requested;
+  } catch {
+    // keep the default
+  }
+
+  const res = NextResponse.redirect(target, 303);
+  res.headers.set("Cache-Control", "no-store");
+  res.headers.set("Referrer-Policy", "no-referrer");
+  if (tokenAllows(token, "read")) {
+    res.cookies.set(ADMIN_COOKIE, token, {
+      httpOnly: true,
+      secure: true,
+      sameSite: "lax",
+      path: "/",
+      maxAge: 60 * 60 * 24, // 1 day
+    });
+  }
+  return res;
+}
+
+/** Sign-in form. Keeps the token out of URLs and access logs. */
+export async function POST(req: Request) {
+  try {
+    const form = await req.formData();
+    return signIn(req, String(form.get("token") || "").trim(), String(form.get("redirect") || ""));
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
+/** Supports existing staff bookmarks. Prefer the form. */
 export async function GET(req: Request) {
   try {
-    const url = new URL(req.url);
-    const token = (url.searchParams.get("token") || "").trim();
-    const redirectTo = url.searchParams.get("redirect") || "/";
-
-    // Build absolute redirect URL (fixes edge cases in dev/preview)
-    const redirectAbs = new URL(redirectTo, url.origin);
-
-    const tokens = [process.env.RECONCILE_TOKEN, process.env.AUDIT_TOKEN]
-      .filter(Boolean) as string[];
-
-    if (tokens.length === 0) {
-      // Misconfiguration: no tokens in env
-      return NextResponse.json(
-        { ok: false, error: "No admin tokens configured on server." },
-        { status: 500 }
-      );
-    }
-
-    if (!token) {
-      // Missing token in query
-      return NextResponse.json(
-        { ok: false, error: "Missing ?token=" },
-        { status: 400 }
-      );
-    }
-
-    const valid = tokens.includes(token);
-    // Always redirect back to the target page, even if invalid;
-    // only set the cookie when valid.
-    const res = NextResponse.redirect(redirectAbs);
-
-    if (valid) {
-      res.cookies.set("hv_admin", token, {
-        httpOnly: true,
-        secure: true,
-        sameSite: "lax",
-        path: "/",
-        maxAge: 60 * 60 * 24, // 1 day
-      });
-    }
-
-    return res;
-  } catch (err: any) {
-    return NextResponse.json(
-      { ok: false, error: err?.message || "Auth route failed" },
-      { status: 500 }
-    );
+    const { searchParams } = new URL(req.url);
+    return signIn(req, (searchParams.get("token") || "").trim(), searchParams.get("redirect") || "");
+  } catch (error) {
+    return errorResponse(error);
   }
 }
