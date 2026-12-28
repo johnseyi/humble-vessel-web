@@ -1,59 +1,121 @@
-# Humble Vessel
+# Humble Vessel Foundation and Clinic
 
-Website for **Humble Vessel Foundation and Clinic**, a community healthcare initiative serving Bukasa, Wakiso District, Uganda — affordable, accessible healthcare powered by community support and transparency.
+Bilingual website and donation workflow for a community clinic in Bukasa, Wakiso District, Uganda. Built with Next.js, TypeScript and headless WordPress.
 
-**Live:** https://humblevesselfoundationandclinic.org
+**Demo:** https://humble-vessel-web.vercel.app/en
 
-A bilingual (English / Luganda) Next.js site with real donation flows: donors can give by Ugandan mobile money (MTN / Airtel merchant code) or international SWIFT bank transfer, and every pledge is recorded as a donation intent that staff reconcile against actual payments in a small admin dashboard.
+![Donation page with local and international payment options](docs/donate-page.png)
 
-## Features
+## The problem
 
-- **Bilingual EN / Luganda** — locale-prefixed routes (`/en`, `/lg`) with per-locale JSON dictionaries and a language toggle
-- **Donation flows** — mobile money (MTN/Airtel merchant code) and SWIFT bank transfer; each initiation creates a donation intent, generates a payment-instructions PDF, and emails it to the donor
-- **Admin reconcile dashboard** — list, update, and resend donation intents so offline payments can be matched to pledges
-- **WordPress as headless backend** — services, stories, and reviews come from a WP install (ACF fields via REST); donation intents are stored as a WP custom post type through the REST API with Application Passwords
-- Volunteer application flow with email notifications (plus a webhook endpoint)
-- Contact and notification email via nodemailer, basic per-IP rate limiting on payment routes
-- Gallery, transparency page, impact stats, testimonials, WhatsApp/chat buttons, Framer Motion animations
-- SEO plumbing: `sitemap.ts`, `robots.ts`, per-locale metadata, cache/security headers in `vercel.json`
+The clinic needed to accept support from local donors paying by mobile money and overseas donors paying by bank transfer, without a card gateway. Those payments arrive outside the website, so staff also needed a way to connect each one to the person who pledged it.
 
-## Tech stack
+## Main features
 
-- Next.js 15 (App Router, Turbopack) + TypeScript + React 19
-- Tailwind CSS, Framer Motion
-- nodemailer (email), pdf-lib (server-side PDF generation)
-- Headless WordPress (content + donation-intent storage)
-- Deployed on Vercel
+- **English and Luganda** pages under `/en` and `/lg`, with a language toggle
+- **Two ways to give:** Airtel Money merchant payment, or international SWIFT transfer
+- **Payment instructions** generated as a PDF and emailed to the donor
+- **Donation records** stored in WordPress with a unique payment reference
+- **Reconciliation dashboard** where staff filter pledges and export them to CSV
+- **Editable content:** services, stories, reviews and gallery images come from WordPress
+- Volunteer applications, a transparency page, a sitemap and per-page metadata
 
-## Implementation notes
+## Technology stack
 
-- **i18n without a library:** localization is hand-rolled — `middleware.ts` redirects `/` to `/en` and rewrites unprefixed paths to the default locale, while `lib/i18n.ts` lazy-loads `messages/en.json` / `messages/lg.json` per request. No i18n dependency to keep the bundle small.
-- **Offline-first payments:** rather than integrating a card gateway, the site issues a unique reference (e.g. `HV-MM-<timestamp>`), stores a pending intent in WordPress, and emails the donor a pdf-lib-generated instruction sheet for paying via merchant code or SWIFT. The admin reconcile screen closes the loop when money arrives.
+| Area | Tools |
+|---|---|
+| Application | Next.js 15 (App Router), React 19, TypeScript |
+| Interface | Tailwind CSS, Framer Motion |
+| Content and records | Headless WordPress REST API with ACF fields |
+| Email and documents | Nodemailer, pdf-lib |
+| Hosting | Vercel |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Donor -->|pledges an amount| Site[Next.js site]
+    Site -->|creates pending record| WP[(WordPress)]
+    Site -->|builds PDF| PDF[pdf-lib]
+    PDF -->|attached to email| Mail[SMTP]
+    Mail -->|instructions and reference| Donor
+    Donor -->|pays outside the site| Pay[Airtel Money or bank]
+    Pay -.->|staff check the payment| Staff
+    Staff -->|reconcile dashboard| Site
+```
+
+## Engineering decisions
+
+- **Record the pledge first.** The site saves a pending record before it sends instructions. Staff can still see a pledge if the email fails or the donor pays days later.
+- **References for matching.** Every pledge gets a prefixed reference that appears in the email and PDF, giving staff something to search for when money arrives.
+- **Separate staff access.** The dashboard accepts a reconcile token or a read-only audit token. Only the reconcile token can update a record.
+- **Localisation without a library.** [`middleware.ts`](middleware.ts) handles locale routing and [`lib/i18n.ts`](lib/i18n.ts) loads the dictionary for the current language.
 
 ## Getting started
 
+You need Node.js, npm and a WordPress site that exposes the content types used in [`lib/wp.ts`](lib/wp.ts).
+
 ```bash
+git clone https://github.com/johnseyi/humble-vessel-web.git
+cd humble-vessel-web
 npm install
+```
+
+Create `.env.local` using the settings below, then start the development server:
+
+```bash
 npm run dev
 ```
 
-Open http://localhost:3000 (you'll be redirected to `/en`).
+Open http://localhost:3000, which redirects to `/en`.
 
-Content and donation features need environment variables for the WordPress backend (`WP_URL`, Application Password credentials), SMTP/nodemailer settings, and payment details (merchant code, SWIFT account info). Without them the marketing pages still render.
+### Environment configuration
+
+`WP_URL` must point to a reachable WordPress site. The home page and the production build both depend on it.
+
+| Variables | Purpose |
+|---|---|
+| `WP_URL` | WordPress base URL |
+| `WP_BASIC_USER`, `WP_BASIC_PASS` | WordPress Application Password, used to store donations |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` | Outgoing email |
+| `FROM_EMAIL`, `FROM_NAME` | Email sender |
+| `SITE_URL` | Base URL used when sending SWIFT instructions |
+| `AIRTEL_MERCHANT_CODE`, `MOBILE_REFERENCE_PREFIX` | Mobile money settings |
+| `SWIFT_*` | Bank and beneficiary details shown to international donors |
+| `RECONCILE_TOKEN`, `AUDIT_TOKEN`, `AUDITOR_TOKEN` | Staff access |
+| `VOLUNTEER_WEBHOOK_SECRET` | Volunteer webhook verification |
+
+Optional `NEXT_PUBLIC_*` variables configure the WhatsApp, chat, maps and reviews widgets.
+
+### Commands
+
+| Command | Purpose |
+|---|---|
+| `npm run dev` | Start the development server |
+| `npm run build` | Create a production build |
+| `npm start` | Serve the production build |
 
 ## Project structure
 
 ```
-app/
-  [locale]/          # localized pages: home, about, donate (+ checkout/success),
-                     # volunteer, gallery, contact, admin/reconcile
-  api/
-    payments/        # mobile-money & swift: initiate, pdf, email routes
-    admin/           # auth, intent updates, reconcile listing
-    notifications/   # receipt email
-components/          # Hero, FeaturedPrograms, DonationPopup, LanguageToggle, ...
-lib/                 # i18n, wp.ts (WP fetchers), wp-intents (donation intents),
-                     # mailer, email templates, rate limiting, admin auth
-messages/            # en.json, lg.json dictionaries
-middleware.ts        # locale redirect/rewrite
+app/[locale]/    Localised pages, including donate and admin/reconcile
+app/api/         Payment instructions, email, reconciliation and volunteer routes
+components/      Shared interface components
+lib/             WordPress clients, email, localisation and access checks
+messages/        English and Luganda dictionaries
+middleware.ts    Locale routing
 ```
+
+## Known limitations
+
+- Payments are confirmed by staff. The site does not collect money or receive payment callbacks.
+- Weekly and monthly giving is saved as a preference and is not charged automatically.
+- There is no automated test suite yet.
+
+## Author
+
+John Oluwaseyi · [Portfolio](https://johnseyi.github.io/) · [LinkedIn](https://www.linkedin.com/in/johnoluwaseyi/) · [Email](mailto:leojohnseyi@gmail.com)
+
+## Licence
+
+[MIT](LICENSE)
