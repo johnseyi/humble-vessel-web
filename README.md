@@ -33,15 +33,12 @@ The clinic needed to accept support from local donors paying by mobile money and
 ## Architecture
 
 ```mermaid
-flowchart LR
-    Donor -->|pledges an amount| Site[Next.js site]
-    Site -->|creates pending record| WP[(WordPress)]
-    Site -->|builds PDF| PDF[pdf-lib]
-    PDF -->|attached to email| Mail[SMTP]
-    Mail -->|instructions and reference| Donor
-    Donor -->|pays outside the site| Pay[Airtel Money or bank]
-    Pay -.->|staff check the payment| Staff
-    Staff -->|reconcile dashboard| Site
+flowchart TD
+    A[Donor pledges an amount] --> B[Next.js site]
+    B -->|saves pending record| C[(WordPress)]
+    B -->|emails PDF and reference| D[Donor pays by Airtel Money or bank]
+    D --> E[Staff check the payment]
+    C -->|reconciliation dashboard| E
 ```
 
 ## Engineering decisions
