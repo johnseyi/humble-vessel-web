@@ -1,0 +1,25 @@
+# Throwaway WordPress for the plugin tests. Reachable only from this computer, and nothing is kept.
+name: humble-vessel-test
+services:
+  db:
+    image: mariadb:11.4@sha256:a106fece95d9c406df814614fb6c7922df0687a04b38810c794223e12758eca0
+    environment: { MARIADB_ROOT_PASSWORD: local-test-only, MARIADB_DATABASE: wordpress }
+    tmpfs: [/var/lib/mysql]
+    healthcheck:
+      test: [CMD, healthcheck.sh, --connect, --innodb_initialized]
+      interval: 1s
+      retries: 60
+  wordpress:
+    image: wordpress:php8.3-apache@sha256:02ef7e6591ddaf2d34d17412c4b2119a49097a125739e59ff4cac4c7866e47e8
+    depends_on: { db: { condition: service_healthy } }
+    ports: ["127.0.0.1:4280:80"]
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_USER: root
+      WORDPRESS_DB_PASSWORD: local-test-only
+      WORDPRESS_DB_NAME: wordpress
+      WP_ENVIRONMENT_TYPE: local # Allows Application Passwords without HTTPS.
+      WORDPRESS_CONFIG_EXTRA: "define('WP_HTTP_BLOCK_EXTERNAL', true); define('DISABLE_WP_CRON', true);"
+    volumes:
+      - ../../wordpress/humble-vessel-donations:/var/www/html/wp-content/plugins/humble-vessel-donations:ro
+      - ./fixtures:/fixtures:ro
