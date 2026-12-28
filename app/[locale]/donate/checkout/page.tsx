@@ -1,20 +1,12 @@
 "use client";
 
-import React, { Suspense, useState } from "react";
+import React, { Suspense, useRef, useState } from "react";
 import { useSearchParams, usePathname } from "next/navigation";
 import Section from "@/components/Section";
 import Button from "@/components/Button";
 
 type Cadence = "one_time" | "weekly" | "biweekly" | "monthly";
 type Tab = "local" | "intl";
-
-// ArrayBuffer -> base64 (browser)
-function arrayBufferToBase64(buf: ArrayBuffer): string {
-  let binary = "";
-  const bytes = new Uint8Array(buf);
-  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
-  return typeof btoa !== "undefined" ? btoa(binary) : "";
-}
 
 async function safeJson(res: Response) {
   try {
@@ -30,6 +22,26 @@ function extractErrorMessage(data: any): string | null {
   if (data.error) return String(data.error);
   if (data.message) return String(data.message);
   return null;
+}
+
+/** Saves the instructions PDF. The next page offers the download again if this fails. */
+async function downloadPdf(kind: "mobile-money" | "swift", reference: string) {
+  try {
+    const res = await fetch(`/api/payments/${kind}/pdf`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reference }),
+    });
+    if (!res.ok) return;
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `HumbleVessel_${kind === "swift" ? "SWIFT" : "Airtel"}_${reference}.pdf`;
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch {
+    // ignore
+  }
 }
 
 function CheckoutInner() {
@@ -56,6 +68,31 @@ function CheckoutInner() {
   const [consent, setConsent] = useState(false);
 
   const [loading, setLoading] = useState(false);
+
+  // Retrying the same details reuses one ID, so the server never records the donation twice.
+  const lastRequest = useRef({ details: "", id: "" });
+  const requestIdFor = (details: string) => {
+    if (lastRequest.current.details !== details) {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      const id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      lastRequest.current = { details, id };
+    }
+    return lastRequest.current.id;
+  };
+
+  const initiate = async (kind: "mobile-money" | "swift", details: object) => {
+    const requestId = requestIdFor(JSON.stringify([kind, details]));
+    try {
+      const res = await fetch(`/api/payments/${kind}/initiate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...details, requestId }),
+      });
+      return { ok: res.ok, data: await safeJson(res) };
+    } catch {
+      return { ok: false, data: null };
+    }
+  };
 
   const proceed = async (): Promise<void> => {
     if (loading) return;
@@ -90,22 +127,14 @@ function CheckoutInner() {
         return;
       }
 
-      // ✅ initiate (server will email PDF if email provided — we’ll add that next)
-      const res = await fetch("/api/payments/mobile-money/initiate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          amount,
-          currency: "UGX",
-          network: "airtel",
-          donorEmail: donorEmailLocal || undefined,
-          cadence,
-        }),
+      const { ok, data } = await initiate("mobile-money", {
+        amount,
+        currency: "UGX",
+        donorEmail: donorEmailLocal || undefined,
+        cadence,
       });
 
-      const data = await safeJson(res);
-
-      if (!res.ok) {
+      if (!ok) {
         alert(
           extractErrorMessage(data) ||
           (locale === "lg" ? "Wabaddewo ekizibu. Gezaako nate." : "Something went wrong. Please try again.")
@@ -123,37 +152,11 @@ function CheckoutInner() {
         return;
       }
 
-      // Optional: still download PDF for donor immediately
-      try {
-        const resPdf = await fetch("/api/payments/mobile-money/pdf", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            merchantCode: "6890724",
-            reference: data.reference,
-            amount,
-            currency: "UGX",
-          }),
-        });
-
-        if (resPdf.ok) {
-          const buf = await resPdf.arrayBuffer();
-
-          const blob = new Blob([buf], { type: "application/pdf" });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = `HumbleVessel_Airtel_${data.reference}.pdf`;
-          a.click();
-          URL.revokeObjectURL(url);
-        }
-      } catch {
-        // ignore
-      }
+      await downloadPdf("mobile-money", data.reference);
 
       window.location.href =
-        `/${locale}/donate/donate-success?method=mm&ref=${encodeURIComponent(data.reference)}` +
-        `&amount=${encodeURIComponent(String(amount))}&currency=UGX`;
+        `/${locale}/donate/donate-success?ref=${encodeURIComponent(data.reference)}` +
+        `&email=${encodeURIComponent(data.email || "")}`;
 
       return;
     }
@@ -168,22 +171,15 @@ function CheckoutInner() {
       return;
     }
 
-    // ✅ initiate (SWIFT already emails on server)
-    const res = await fetch("/api/payments/swift/initiate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        amount,
-        currency: "USD",
-        donorName,
-        donorEmail,
-        cadence,
-      }),
+    const { ok, data } = await initiate("swift", {
+      amount,
+      currency: "USD",
+      donorName,
+      donorEmail,
+      cadence,
     });
 
-    const data = await safeJson(res);
-
-    if (!res.ok) {
+    if (!ok) {
       alert(
         extractErrorMessage(data) ||
         (locale === "lg" ? "Wabaddewo ekizibu. Gezaako nate." : "Something went wrong. Please try again.")
@@ -192,49 +188,20 @@ function CheckoutInner() {
       return;
     }
 
-    if (!data?.reference || !data?.instructions) {
+    if (!data?.reference) {
       alert(locale === "lg"
-        ? "Server tewaddemu reference/instructions. Gezaako nate."
-        : "Server did not return reference/instructions. Please try again."
+        ? "Server tewaddemu reference. Gezaako nate."
+        : "Server did not return a reference. Please try again."
       );
       setLoading(false);
       return;
     }
 
-    // Optional: download PDF immediately (but NO email here)
-    try {
-      const resPdf = await fetch("/api/payments/swift/pdf", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          instructions: data.instructions,
-          reference: data.reference,
-          donorName,
-          donorEmail,
-          amount,
-          currency: "USD",
-          feeUSD: data.feeUSD,
-          receiveCurrency: "UGX",
-        }),
-      });
-
-      if (resPdf.ok) {
-        const buf = await resPdf.arrayBuffer();
-        const blob = new Blob([buf], { type: "application/pdf" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `HumbleVessel_SWIFT_${data.reference}.pdf`;
-        a.click();
-        URL.revokeObjectURL(url);
-      }
-    } catch {
-      // ignore
-    }
+    await downloadPdf("swift", data.reference);
 
     window.location.href =
-      `/${locale}/donate/donate-success?method=swift&ref=${encodeURIComponent(data.reference)}` +
-      `&amount=${encodeURIComponent(String(amount))}&currency=USD`;
+      `/${locale}/donate/donate-success?ref=${encodeURIComponent(data.reference)}` +
+      `&email=${encodeURIComponent(data.email || "")}`;
 
     return;
   };

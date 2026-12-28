@@ -46,6 +46,8 @@ flowchart TD
 - **Record the pledge first.** The site saves a pending record before it sends instructions. Staff can still see a pledge if the email fails or the donor pays days later.
 - **References for matching.** Every pledge gets a prefixed reference that appears in the email and PDF, giving staff something to search for when money arrives.
 - **Separate staff access.** The dashboard accepts a reconcile token or a read-only audit token. Only the reconcile token can update a record.
+- **Safe retries.** Each checkout has its own request ID. Submitting it again returns the same donation instead of recording it twice.
+- **Honest failures.** Donors only see a confirmation for a stored record, and are told if the email could not be sent.
 - **Localisation without a library.** [`middleware.ts`](middleware.ts) handles locale routing and [`lib/i18n.ts`](lib/i18n.ts) loads the dictionary for the current language.
 
 ## Getting started
@@ -76,11 +78,12 @@ Open http://localhost:3000, which redirects to `/en`.
 | `WP_BASIC_USER`, `WP_BASIC_PASS` | WordPress Application Password, used to store donations |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` | Outgoing email |
 | `FROM_EMAIL`, `FROM_NAME` | Email sender |
-| `SITE_URL` | Base URL used when sending SWIFT instructions |
 | `AIRTEL_MERCHANT_CODE`, `MOBILE_REFERENCE_PREFIX` | Mobile money settings |
 | `SWIFT_*` | Bank and beneficiary details shown to international donors |
 | `RECONCILE_TOKEN`, `AUDIT_TOKEN`, `AUDITOR_TOKEN` | Staff access |
 | `VOLUNTEER_WEBHOOK_SECRET` | Volunteer webhook verification |
+
+See the [operations guide](docs/OPERATIONS.md) for the WordPress fields, staff access and recovery steps.
 
 Optional `NEXT_PUBLIC_*` variables configure the WhatsApp, chat, maps and reviews widgets.
 
@@ -91,6 +94,10 @@ Optional `NEXT_PUBLIC_*` variables configure the WhatsApp, chat, maps and review
 | `npm run dev` | Start the development server |
 | `npm run build` | Create a production build |
 | `npm start` | Serve the production build |
+| `npm run typecheck` | Check types |
+| `npm test` | Run the donation and access tests |
+
+The tests need Node.js 22.18 or later. They use local stand-ins for WordPress and email, and block connections to any other address.
 
 ## Project structure
 
@@ -99,6 +106,7 @@ app/[locale]/    Localised pages, including donate and admin/reconcile
 app/api/         Payment instructions, email, reconciliation and volunteer routes
 components/      Shared interface components
 lib/             WordPress clients, email, localisation and access checks
+tests/           Donation, email and staff access tests
 messages/        English and Luganda dictionaries
 middleware.ts    Locale routing
 ```
@@ -107,7 +115,8 @@ middleware.ts    Locale routing
 
 - Payments are confirmed by staff. The site does not collect money or receive payment callbacks.
 - Weekly and monthly giving is saved as a preference and is not charged automatically.
-- There is no automated test suite yet.
+- Automated tests cover the donation, email and staff routes, not the interface.
+- Rate limits are kept separately by each server instance.
 
 ## Author
 

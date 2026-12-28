@@ -2,7 +2,9 @@
 export const runtime = 'nodejs';
 
 import { NextResponse } from 'next/server';
-import nodemailer from 'nodemailer';
+import { secretsMatch } from '@/lib/admin-auth';
+import { errorResponse, notConfigured, logEvent } from '@/lib/errors';
+import { sendMail } from '@/lib/mailer';
 
 // ——— helper: tolerant JSON/body reader ———
 async function readBody(req: Request): Promise<any> {
@@ -49,12 +51,18 @@ export async function OPTIONS() {
 // ——— real submission ———
 export async function POST(req: Request) {
   try {
-    // Optional: protect with a secret, but DO NOT block GET/HEAD above.
+    // Do not block GET/HEAD above: Forminator uses them to test the address.
     const required = (process.env.VOLUNTEER_WEBHOOK_SECRET || '').trim();
-    if (required) {
+    if (!required) {
+      // Local development may run without a secret. Production must not accept open submissions.
+      if (process.env.NODE_ENV !== 'development') {
+        logEvent('configuration_missing', { names: 'VOLUNTEER_WEBHOOK_SECRET' });
+        throw notConfigured();
+      }
+    } else {
       const url = new URL(req.url);
       const s = req.headers.get('x-webhook-secret') || url.searchParams.get('secret') || '';
-      if (s !== required) {
+      if (!secretsMatch(s, required)) {
         return NextResponse.json({ ok: false, error: 'Forbidden' }, { status: 403 });
       }
     }
@@ -62,42 +70,32 @@ export async function POST(req: Request) {
     const payload = await readBody(req);
     const f = toFlat(payload);
 
-    const first = f.first_name || f.firstname || '';
-    const last  = f.last_name  || f.lastname  || '';
-    const email = f.email || '';
-    const phone = f.phone || '';
-    const interest = f.interest_area || f.interestarea || f.interestedarea || '';
-    const message = f.message || f.notes || '';
+    const field = (...names: string[]) => {
+      const value = names.map((name) => f[name]).find(Boolean) ?? '';
+      return (Array.isArray(value) ? value.join(', ') : String(value)).slice(0, 2000);
+    };
+    const name = `${field('first_name', 'firstname')} ${field('last_name', 'lastname')}`.replace(/\s+/g, ' ').trim();
+    const email = field('email');
 
-    // Optional email to your inbox (uses existing SMTP env)
-    const host = process.env.SMTP_HOST;
-    const user = process.env.SMTP_USER;
-    const pass = process.env.SMTP_PASS;
-    const port = Number(process.env.SMTP_PORT || 587);
-    const to   = process.env.FROM_EMAIL || 'info@humblevesselfoundationandclinic.org';
-    const from = `${process.env.FROM_NAME || 'Humble Vessel Foundation & Clinic'} <${to}>`;
-
-    if (host && user && pass) {
-      const tx = nodemailer.createTransport({ host, port, auth: { user, pass } });
-      await tx.sendMail({
-        from,
-        to,
-        replyTo: email || undefined,
-        subject: `New Volunteer Application — ${first} ${last}`,
+    if (process.env.SMTP_HOST && process.env.FROM_EMAIL) {
+      await sendMail({
+        to: process.env.FROM_EMAIL,
+        replyTo: /^[^\s@,;<>]+@[^\s@,;<>]+$/.test(email) ? email : undefined,
+        subject: `New Volunteer Application — ${name.slice(0, 120)}`,
         text:
-`Name: ${first} ${last}
+`Name: ${name}
 Email: ${email}
-Phone: ${phone}
-Interest: ${interest}
+Phone: ${field('phone')}
+Interest: ${field('interest_area', 'interestarea', 'interestedarea')}
 
 Message:
-${message || '-'}
+${field('message', 'notes') || '-'}
 `,
       });
     }
 
     return NextResponse.json({ ok: true });
-  } catch (e: any) {
-    return NextResponse.json({ ok: false, error: e?.message || 'Unknown error' }, { status: 500 });
+  } catch (error) {
+    return errorResponse(error);
   }
 }

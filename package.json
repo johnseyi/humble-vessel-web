@@ -5,7 +5,9 @@
   "scripts": {
     "dev": "next dev --turbopack",
     "build": "next build --turbopack",
-    "start": "next start"
+    "start": "next start",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import ./tests/setup.mjs --test tests/*.test.mjs"
   },
   "dependencies": {
     "clsx": "^2.1.1",

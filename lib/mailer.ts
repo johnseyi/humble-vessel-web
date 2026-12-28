@@ -1,40 +1,28 @@
 import nodemailer from "nodemailer";
+import { mailConfig } from "./config";
 
 export type SendMailArgs = {
   to: string;
   subject: string;
-  html: string;
-  text?: string;
-  attachments?: { filename: string; content: Buffer }[];
+  text: string;
+  replyTo?: string;
+  attachments?: { filename: string; content: Buffer; contentType: string }[];
 };
 
-let transporter: nodemailer.Transporter | null = null;
-
-function getTransporter() {
-  if (transporter) return transporter;
-  transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST!,
-    port: Number(process.env.SMTP_PORT || 587),
-    secure: false,
-    auth: {
-      user: process.env.SMTP_USER!,
-      pass: process.env.SMTP_PASS!,
-    },
+/** The sender always comes from server configuration, never from a request. */
+export async function sendMail(message: SendMailArgs) {
+  const config = mailConfig();
+  const transport = nodemailer.createTransport({
+    host: config.host,
+    port: config.port,
+    secure: config.port === 465,
+    auth: { user: config.user, pass: config.pass },
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 15_000,
   });
-  return transporter;
-}
-
-export async function sendMail({ to, subject, html, text, attachments }: SendMailArgs) {
-  const fromName = process.env.FROM_NAME || "Humble Vessel Foundation & Clinic";
-  const fromEmail = process.env.FROM_EMAIL || "no-reply@humblevessel.org";
-
-  const t = getTransporter();
-  await t.sendMail({
-    from: `${fromName} <${fromEmail}>`,
-    to,
-    subject,
-    html,
-    text,
-    attachments,
+  await transport.sendMail({
+    ...message,
+    from: { name: config.fromName, address: config.fromEmail },
   });
 }

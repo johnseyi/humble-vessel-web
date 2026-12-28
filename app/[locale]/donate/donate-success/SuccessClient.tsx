@@ -1,12 +1,31 @@
 // app/[locale]/donate/donate-success/SuccessClient.tsx (or similar)
 "use client";
 
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense } from "react";
 import { useSearchParams, usePathname } from "next/navigation";
 import Link from "next/link";
 import Button from "@/components/Button";
 
-type Method = "mm" | "swift";
+export type Confirmation =
+  | {
+      state: "recorded";
+      reference: string;
+      method: "mobile_money" | "swift";
+      amount: number;
+      currency: string;
+    }
+  | { state: "unavailable"; reference: string }
+  | { state: "not_found" };
+
+// English is shown in both languages until these messages have a reviewed Luganda translation.
+const notices = {
+  emailFailed:
+    "We recorded your donation, but could not email the instructions. Please download the PDF below and keep your payment reference.",
+  unavailable:
+    "We can’t confirm this donation right now because our records are unavailable. Please do not send a payment yet. Keep your reference and try again later, or contact us on WhatsApp.",
+  unconfirmedTitle: "We couldn’t confirm your donation",
+  pdfFailed: "We couldn’t prepare the PDF. Please try again later or contact us on WhatsApp.",
+};
 
 const dict = {
   en: {
@@ -22,7 +41,7 @@ const dict = {
     ],
     downloadAirtel: "Download Airtel Instructions (PDF)",
     swiftIntro:
-      "We’ve emailed your SWIFT instructions PDF. Please include the payment reference exactly as shown.",
+      "Please make your transfer using the details in the SWIFT instructions PDF. We’ve emailed you a copy. Please include the payment reference exactly as shown.",
     downloadSwift: "Download SWIFT Instructions (PDF)",
     help: "Need help? Contact us on WhatsApp:",
     noCtx: "We couldn’t find your donation details on this page.",
@@ -49,135 +68,45 @@ const dict = {
   },
 };
 
-function Inner() {
+function Inner({ confirmation }: { confirmation: Confirmation }) {
   const sp = useSearchParams();
   const pathname = usePathname() || "/en";
   const locale = (pathname.split("/")[1] || "en") as "en" | "lg";
   const t = dict[locale];
 
-  const [mmPayload, setMmPayload] = useState<any>(null);
-  const [swiftPayload, setSwiftPayload] = useState<any>(null);
-  const [isReady, setIsReady] = useState(false);
-
-  const urlMethod = (sp.get("method") as Method | null) || null;
-  const refFromUrl = sp.get("ref") || "";
-  const urlAmount = sp.get("amount");
-  const urlCurrency = sp.get("currency");
-
-  useEffect(() => {
-    try {
-      const mm = sessionStorage.getItem("hv_last_local_payload");
-      const sw = sessionStorage.getItem("hv_last_swift_payload");
-      if (mm) setMmPayload(JSON.parse(mm));
-      if (sw) setSwiftPayload(JSON.parse(sw));
-    } catch {
-      // ignore
-    }
-    setIsReady(true);
-  }, []);
-
-  const method: Method | null = useMemo(() => {
-    if (urlMethod) return urlMethod;
-    if (mmPayload?.method === "mobile_money") return "mm";
-    if (swiftPayload?.method === "swift") return "swift";
-    return null;
-  }, [urlMethod, mmPayload, swiftPayload]);
-
-  const reference =
-    refFromUrl || mmPayload?.reference || swiftPayload?.reference || "";
-
-  // ---- Amount: URL first, then payload; safest parsing ----
-  const rawAmount =
-    method === "mm"
-      ? mmPayload?.amount ?? urlAmount
-      : swiftPayload?.amount ?? urlAmount;
-
-  const amountNum =
-    rawAmount !== undefined && rawAmount !== null && !Number.isNaN(Number(rawAmount))
-      ? Number(rawAmount)
-      : 0;
-
-  // ---- Currency: payload first, then URL, then sensible default ----
-  const currency =
-    (method === "mm" ? mmPayload?.currency : swiftPayload?.currency) ||
-    urlCurrency ||
-    (method === "mm" ? "UGX" : "USD");
+  const emailFailed = sp.get("email") === "failed";
 
   const whatsapp = process.env.NEXT_PUBLIC_ORG_WHATSAPP || "+256 774 381 886";
 
   const langHref = (targetLocale: "en" | "lg") => {
     const parts = pathname.split("/").slice(2); // after locale
     const base = `/${targetLocale}/${parts.join("/")}`.replace(/\/+$/, "");
-    const qs = new URLSearchParams();
-    if (method) qs.set("method", method);
-    if (reference) qs.set("ref", reference);
-    if (urlAmount) qs.set("amount", urlAmount);
-    if (urlCurrency) qs.set("currency", urlCurrency);
+    const qs = new URLSearchParams(sp.toString());
     const q = qs.toString();
     return q ? `${base}?${q}` : base;
   };
 
-  const downloadAirtelPdf = async () => {
+  const downloadPdf = async (kind: "mobile-money" | "swift", reference: string) => {
     try {
-      const res = await fetch("/api/payments/mobile-money/pdf", {
+      const res = await fetch(`/api/payments/${kind}/pdf`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          merchantCode: "6890724",
-          amount: amountNum,
-          currency,
-          reference,
-        }),
+        body: JSON.stringify({ reference }),
       });
-      if (!res.ok) return;
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
+      if (!res.ok) throw new Error("PDF unavailable");
+      const url = URL.createObjectURL(await res.blob());
       const a = document.createElement("a");
       a.href = url;
-      a.download = `HumbleVessel_Airtel_${reference || "instructions"}.pdf`;
+      a.download = `HumbleVessel_${kind === "swift" ? "SWIFT" : "Airtel"}_${reference}.pdf`;
       a.click();
       URL.revokeObjectURL(url);
     } catch {
-      // ignore
+      alert(notices.pdfFailed);
     }
   };
 
-  const downloadSwiftPdf = async () => {
-    try {
-      const payload = swiftPayload || {};
-      const res = await fetch("/api/payments/swift/pdf", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          instructions: payload.instructions,
-          reference,
-          donorName: payload.donorName,
-          donorEmail: payload.donorEmail,
-          amount: payload.amount ?? amountNum,
-          currency: payload.currency ?? currency ?? "USD",
-          feeUSD: payload.feeUSD,
-          receiveCurrency: payload.receiveCurrency ?? "UGX",
-        }),
-      });
-      if (!res.ok) return;
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `HumbleVessel_SWIFT_${reference || "instructions"}.pdf`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } catch {
-      // ignore
-    }
-  };
-
-  if (!isReady) {
-    return <div className="max-w-2xl mx-auto p-6">Loading…</div>;
-  }
-
-  // Graceful fallback if method missing
-  if (!method) {
+  // Never thank the donor for a donation we cannot find.
+  if (confirmation.state !== "recorded") {
     return (
       <main className="max-w-2xl mx-auto p-6">
         <div className="flex items-center gap-3 mb-4">
@@ -196,9 +125,21 @@ function Inner() {
           </Link>
         </div>
 
-        <h1 className="text-2xl font-bold mb-3">{t.title}</h1>
+        <h1 className="text-2xl font-bold mb-3">{notices.unconfirmedTitle}</h1>
         <div className="p-4 border rounded-xl bg-yellow-50">
-          {t.noCtx}
+          {confirmation.state === "unavailable" ? (
+            <>
+              <p>{notices.unavailable}</p>
+              <p className="mt-2 text-sm">
+                <b>Ref:</b> {confirmation.reference}
+              </p>
+              <a href={`https://wa.me/${whatsapp.replace(/\D/g, "")}`} className="underline">
+                {whatsapp}
+              </a>
+            </>
+          ) : (
+            t.noCtx
+          )}
           <div className="mt-3">
             <Link href={`/${locale}/donate`} className="underline">
               {t.goHome}
@@ -209,13 +150,11 @@ function Inner() {
     );
   }
 
-  const formattedAmount =
-    amountNum > 0
-      ? amountNum.toLocaleString(undefined, {
-          minimumFractionDigits: 0,
-          maximumFractionDigits: 0,
-        })
-      : "—";
+  const { method, reference, amount, currency } = confirmation;
+  const formattedAmount = amount.toLocaleString(undefined, {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  });
 
   return (
     <main className="max-w-2xl mx-auto p-6">
@@ -237,8 +176,12 @@ function Inner() {
 
       <h1 className="text-2xl font-bold mb-4">{t.title}</h1>
 
+      {emailFailed && (
+        <div className="p-4 mb-4 border rounded-xl bg-yellow-50">{notices.emailFailed}</div>
+      )}
+
       <div className="p-4 border rounded-xl bg-gray-50 space-y-3">
-        {method === "mm" ? (
+        {method === "mobile_money" ? (
           <>
             <p className="mb-1">{t.mmIntro}</p>
             <ul className="list-disc ml-6 space-y-1 text-sm">
@@ -246,23 +189,23 @@ function Inner() {
                 <li key={i}>{s}</li>
               ))}
               <li>
-                <b>Ref:</b> {reference || "—"} &nbsp;•&nbsp; <b>{currency}</b>{" "}
+                <b>Ref:</b> {reference} &nbsp;•&nbsp; <b>{currency}</b>{" "}
                 {formattedAmount}
               </li>
             </ul>
             <div className="pt-2">
-              <Button onClick={downloadAirtelPdf}>{t.downloadAirtel}</Button>
+              <Button onClick={() => downloadPdf("mobile-money", reference)}>{t.downloadAirtel}</Button>
             </div>
           </>
         ) : (
           <>
-            <p className="mb-2">{t.swiftIntro}</p>
+            {!emailFailed && <p className="mb-2">{t.swiftIntro}</p>}
             <p className="text-sm">
-              <b>Ref:</b> {reference || "—"} &nbsp;•&nbsp; <b>{currency}</b>{" "}
+              <b>Ref:</b> {reference} &nbsp;•&nbsp; <b>{currency}</b>{" "}
               {formattedAmount}
             </p>
             <div className="pt-2">
-              <Button onClick={downloadSwiftPdf}>{t.downloadSwift}</Button>
+              <Button onClick={() => downloadPdf("swift", reference)}>{t.downloadSwift}</Button>
             </div>
           </>
         )}
@@ -281,10 +224,10 @@ function Inner() {
   );
 }
 
-export default function SuccessClient() {
+export default function SuccessClient({ confirmation }: { confirmation: Confirmation }) {
   return (
     <Suspense fallback={<div className="max-w-2xl mx-auto p-6">Loading…</div>}>
-      <Inner />
+      <Inner confirmation={confirmation} />
     </Suspense>
   );
 }
