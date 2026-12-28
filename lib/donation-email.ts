@@ -4,7 +4,7 @@ import type { Donation } from "./donations";
 import { sendMail } from "./mailer";
 
 /** Builds and sends the payment instructions using only the stored donation record. */
-export async function sendInstructionsEmail(donation: Donation) {
+export async function sendInstructionsEmail(donation: Donation, beforeSend: () => Promise<void>) {
   const { subject, text } = donation.method === "swift" ? swiftMessage(donation) : airtelMessage(donation);
   await sendMail({
     to: donation.donorEmail,
@@ -17,7 +17,7 @@ export async function sendInstructionsEmail(donation: Donation) {
         contentType: "application/pdf",
       },
     ],
-  });
+  }, beforeSend);
 }
 
 function airtelMessage({ donorName, amount, currency, reference }: Donation) {

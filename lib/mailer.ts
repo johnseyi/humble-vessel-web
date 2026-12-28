@@ -9,8 +9,14 @@ export type SendMailArgs = {
   attachments?: { filename: string; content: Buffer; contentType: string }[];
 };
 
-/** The sender always comes from server configuration, never from a request. */
-export async function sendMail(message: SendMailArgs) {
+/** The mail server may have accepted the message, but did not confirm it. */
+export class DeliveryUnknownError extends Error {}
+
+/**
+ * The sender always comes from server configuration, never from a request.
+ * `beforeSend` runs once the mail server has accepted our sign-in.
+ */
+export async function sendMail(message: SendMailArgs, beforeSend?: () => Promise<void>) {
   const config = mailConfig();
   const transport = nodemailer.createTransport({
     host: config.host,
@@ -21,8 +27,18 @@ export async function sendMail(message: SendMailArgs) {
     greetingTimeout: 10_000,
     socketTimeout: 15_000,
   });
-  await transport.sendMail({
-    ...message,
-    from: { name: config.fromName, address: config.fromEmail },
-  });
+  if (beforeSend) {
+    await transport.verify();
+    await beforeSend();
+  }
+  try {
+    await transport.sendMail({
+      ...message,
+      from: { name: config.fromName, address: config.fromEmail },
+    });
+  } catch (error: any) {
+    // A reply code is a clear refusal. A lost connection is not.
+    if (error?.responseCode >= 400 || error?.code === "EENVELOPE") throw error;
+    throw new DeliveryUnknownError();
+  }
 }

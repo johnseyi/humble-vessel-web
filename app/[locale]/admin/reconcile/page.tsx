@@ -1,14 +1,12 @@
 // app/[locale]/admin/reconcile/page.tsx
+import type { Metadata } from "next";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { ADMIN_COOKIE, tokenAllows } from "@/lib/admin-auth";
 import ReconcileClient from "./ReconcileClient";
 
 // app/[locale]/admin/reconcile/page.tsx
-export const robots = {
-  index: false,
-  follow: false,
-};
+export const metadata: Metadata = { robots: { index: false, follow: false }, referrer: "no-referrer" };
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;

@@ -4,6 +4,7 @@ import { parseReference, resendInstructions } from "@/lib/donations";
 import { errorResponse, readJsonObject } from "@/lib/errors";
 
 export const runtime = "nodejs";
+export const maxDuration = 60; // Must stay below the lock time in lib/donation-lock.ts
 
 /**
  * Staff only. Body: { reference, force? }

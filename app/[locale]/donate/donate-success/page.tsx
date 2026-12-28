@@ -1,7 +1,11 @@
 // SERVER COMPONENT (no "use client")
 
+import type { Metadata } from "next";
 import { findDonation, parseReference } from "@/lib/donations";
 import SuccessClient, { type Confirmation } from "./SuccessClient";
+
+// The address contains a payment reference, so keep it out of search results and other sites' logs.
+export const metadata: Metadata = { robots: { index: false, follow: false }, referrer: "no-referrer" };
 
 // Configure on the server file (valid in Next 15)
 export const dynamic = "force-dynamic";

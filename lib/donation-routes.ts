@@ -6,10 +6,9 @@ import { clientIp, enforceLimit } from "./ratelimit";
 
 export const initiateHandler = (method: Method) => async (req: Request) => {
   try {
-    const ip = clientIp(req);
-    enforceLimit("donation", ip);
+    enforceLimit("donation", clientIp(req));
     const pledge = parsePledge(method, await readJsonObject(req));
-    return NextResponse.json({ ok: true, ...(await createPledge(pledge, ip)) });
+    return NextResponse.json({ ok: true, ...(await createPledge(pledge)) });
   } catch (error) {
     return errorResponse(error);
   }

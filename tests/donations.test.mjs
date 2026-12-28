@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { configure, fakeSmtp, fakeWordPress, post, read, STAFF } from "./helpers.mjs";
 
 const { POST: startMobile } = await import("@/app/api/payments/mobile-money/initiate/route");
@@ -55,7 +55,7 @@ test("mobile money donation is stored, then emailed from the stored record", asy
 
   const [saved] = wp.records;
   assert.ok(saved.title.rendered.includes(body.reference));
-  assert.equal(saved.meta.amount, 50000);
+  assert.equal(saved.meta.amount, "50000");
   assert.equal(saved.meta.merchant_code, "6890724");
   assert.equal(saved.meta.mm_email_sent, "1");
 
@@ -154,6 +154,109 @@ test("simultaneous submissions create one record and one email", async () => {
   assert.equal(new Set(results.map((r) => r.body.reference)).size, 1);
   assert.equal(wp.creates, 1);
   assert.equal(smtp.messages.length, 1);
+});
+
+test("an interrupted save is completed by the retry, not duplicated", async () => {
+  wp.mode = "interrupted";
+  assert.equal((await startMobile(post(mobile()))).status, 503);
+  assert.equal(smtp.messages.length, 0);
+
+  wp.mode = "ok";
+  const retry = await read(await startMobile(post(mobile())));
+  assert.equal(retry.body.email, "sent");
+  assert.equal(wp.records.length, 1);
+  assert.equal(wp.records[0].meta.reference, retry.body.reference);
+  assert.equal(wp.records[0].meta.donor_email, donor);
+});
+
+test("completing an interrupted record keeps details staff have already changed", async () => {
+  await startMobile(post(mobile()));
+  Object.assign(wp.records[0].meta, { status: "succeeded", notes: "Paid", locale: "" });
+  assert.equal((await startMobile(post(mobile()))).status, 200);
+  assert.equal(wp.records[0].meta.status, "succeeded");
+  assert.equal(wp.records[0].meta.notes, "Paid");
+});
+
+test("when WordPress saves but its reply is lost, the lock is kept and the retry finds the record", async () => {
+  wp.mode = "lost-response";
+  assert.equal((await startMobile(post(mobile()))).status, 503);
+  assert.equal(wp.locks.size, 1);
+
+  wp.mode = "ok";
+  wp.locks.clear(); // the lock expires
+  assert.equal((await read(await startMobile(post(mobile())))).body.email, "sent");
+  assert.equal(wp.records.length, 1);
+  assert.equal(wp.locks.size, 0);
+});
+
+test("an email with a lost confirmation is reported as unconfirmed and never repeated automatically", async () => {
+  smtp.dropAfterData = true;
+  assert.equal((await read(await startSwift(post(swift())))).body.email, "unconfirmed");
+  assert.equal(smtp.messages.length, 1);
+
+  smtp.dropAfterData = false;
+  const retry = await read(await startSwift(post(swift())));
+  assert.equal(retry.body.email, "unconfirmed");
+  assert.equal(smtp.messages.length, 1);
+
+  const { reference } = retry.body;
+  const refused = await read(await resend(post({ reference }, staff(STAFF.resend))));
+  assert.equal(refused.body.code, "email_unconfirmed");
+  assert.equal((await read(await resend(post({ reference, force: true }, staff(STAFF.resend))))).body.email, "sent");
+  assert.equal(smtp.messages.length, 2);
+  assert.equal(wp.records[0].meta.email_state, "sent");
+});
+
+test("no email is sent when the attempt cannot be recorded first", async () => {
+  wp.mode = "drops-email-state";
+  assert.equal((await read(await startSwift(post(swift())))).body.email, "failed");
+  assert.equal(smtp.messages.length, 0);
+});
+
+test("one bank transaction cannot confirm two donations by accident", async () => {
+  const [a, b] = [record(), record({ reference: "HV-MM-1700000000001" })];
+  const pay = (id, extra) => update(post({ id, status: "succeeded", bank_tx_ref: "TX1", ...extra }, staff(STAFF.write)));
+  const results = await Promise.all([pay(a.id), pay(b.id)]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 409]);
+
+  const other = results[0].status === 409 ? a : b;
+  assert.equal((await read(await pay(other.id, { bank_tx_ref: "tx1" }))).body.code, "duplicate_transaction");
+  assert.equal(other.meta.status, "pending");
+  assert.equal((await pay(other.id, { allowSharedTransaction: true })).status, 200);
+});
+
+// ------------------------------------------------------------------ privacy
+
+test("new records are private and do not store the donor's network address", async () => {
+  await startMobile(post(mobile(), { "x-real-ip": "203.0.113.9" }));
+  assert.equal(wp.records[0].status, "private");
+  assert.ok(!JSON.stringify(wp.records).includes("203.0.113.9"));
+});
+
+for (const mode of ["no-plugin", "public-records"]) {
+  test(`donor details are never sent to WordPress when it is not protecting them (${mode})`, async () => {
+    wp.mode = mode;
+    const { status, body } = await read(await startMobile(post(mobile())));
+    assert.equal(status, 503);
+    assert.equal(body.code, "storage_unavailable");
+    assert.equal(wp.creates, 0);
+    assert.equal(wp.locks.size, 0);
+  });
+}
+
+test("a missing plugin is reported as unavailable, not as an unknown donation", async () => {
+  record();
+  wp.mode = "no-plugin";
+  assert.equal((await mobilePdf(post({ reference: "HV-MM-9999999999" }))).status, 503);
+});
+
+test("public pages do not read donation records", () => {
+  const allowed = /^(app\/api\/|app\/\[locale\]\/(admin|donate\/donate-success)\/|lib\/)/;
+  const readers = ["app", "components", "lib"]
+    .flatMap((dir) => readdirSync(dir, { recursive: true }).map((file) => `${dir}/${file}`))
+    .filter((file) => /\.tsx?$/.test(file) && /wp-intents|lib\/donations|donation-intents/.test(readFileSync(file, "utf8")));
+  assert.ok(readers.length > 0);
+  assert.deepEqual(readers.filter((file) => !allowed.test(file)), []);
 });
 
 test("a request id cannot be reused for different details", async () => {

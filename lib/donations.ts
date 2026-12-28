@@ -1,18 +1,22 @@
 import { createHash, randomUUID } from "node:crypto";
 import { merchantCode, swiftConfig } from "./config";
 import { sendInstructionsEmail } from "./donation-email";
+import { withLock, type Lease } from "./donation-lock";
 import { PublicError, logEvent } from "./errors";
+import { DeliveryUnknownError } from "./mailer";
 import { enforceLimit } from "./ratelimit";
 import {
   createIntent,
   findIntentByReference,
+  findInterruptedIntent,
+  findOthersWithBankReference,
   getIntent,
   updateIntentMeta,
   type IntentItem,
 } from "./wp-intents";
 
 export type Method = "mobile_money" | "swift";
-export type EmailStatus = "sent" | "already_sent" | "failed" | "not_requested";
+export type EmailStatus = "sent" | "already_sent" | "unconfirmed" | "failed" | "not_requested";
 
 export type Donation = {
   id: number;
@@ -23,6 +27,8 @@ export type Donation = {
   donorEmail: string;
   donorName: string;
   emailSent: boolean;
+  /** An earlier attempt stopped before its result was known. */
+  emailUnconfirmed: boolean;
 };
 
 const CADENCES = ["one_time", "weekly", "biweekly", "monthly"];
@@ -147,94 +153,117 @@ export function toDonation(item: IntentItem): Donation {
     donorEmail: String(meta.donor_email || "").trim(),
     donorName: cleanName(meta.donor_name),
     emailSent: sent === true || sent === 1 || sent === "1",
+    emailUnconfirmed: meta.email_state === "sending",
   };
 }
 
-export async function findDonation(reference: string, options?: { includeLegacy?: boolean }) {
-  const item = await findIntentByReference(reference, options);
+export async function findDonation(reference: string) {
+  const item = await findIntentByReference(reference);
   return item && toDonation(item);
 }
 
-// Identical requests that overlap on one server share a single result.
-const inFlight = new Map<string, Promise<unknown>>();
-function once<T>(key: string, work: () => Promise<T>): Promise<T> {
-  const running = inFlight.get(key) as Promise<T> | undefined;
-  if (running) return running;
-  const promise = work().finally(() => inFlight.delete(key));
-  inFlight.set(key, promise);
-  return promise;
-}
-
-async function deliverInstructions(donation: Donation, force = false): Promise<EmailStatus> {
+/**
+ * Sends the instructions at most once. The attempt is recorded before sending, so if it is cut off
+ * a later request reports "unconfirmed" and does not send a second copy. Call while holding the lock.
+ */
+async function deliverInstructions(donation: Donation, lease: Lease, force = false): Promise<EmailStatus> {
   if (!donation.donorEmail) return "not_requested";
-  if (donation.emailSent && !force) return "already_sent";
+  if (!force) {
+    if (donation.emailSent) return "already_sent";
+    if (donation.emailUnconfirmed) return "unconfirmed";
+  }
   if (!EMAIL.test(donation.donorEmail)) return "failed";
+
+  let started = false;
   try {
-    await sendInstructionsEmail(donation);
-  } catch {
-    // SMTP errors can contain the recipient, so record only that it happened.
+    await sendInstructionsEmail(donation, async () => {
+      lease.check();
+      started = true;
+      await updateIntentMeta(donation.id, { email_state: "sending" });
+      lease.check();
+    });
+  } catch (error) {
+    // SMTP errors can contain the recipient, so record only what happened.
+    if (error instanceof DeliveryUnknownError) {
+      logEvent("instructions_email_unconfirmed", { record: donation.id });
+      return "unconfirmed";
+    }
     logEvent("instructions_email_failed", { record: donation.id });
+    if (started) await saveEmailState(donation, { email_state: "failed" });
     return "failed";
   }
-  try {
-    await updateIntentMeta(donation.id, { [EMAIL_SENT_FIELD[donation.method]]: "1" });
-  } catch {
-    logEvent("email_sent_flag_not_saved", { record: donation.id });
-  }
+  await saveEmailState(donation, { email_state: "sent", [EMAIL_SENT_FIELD[donation.method]]: "1" });
   return "sent";
 }
 
-export async function createPledge(input: PledgeInput, clientIp: string) {
+/** If this fails the record stays at "sending", which also prevents a second copy. */
+async function saveEmailState(donation: Donation, state: Record<string, string>) {
+  try {
+    await updateIntentMeta(donation.id, state);
+  } catch {
+    logEvent("email_state_not_saved", { record: donation.id });
+  }
+}
+
+/**
+ * Returns the record for this request, creating it if needed. A record that was cut off while being
+ * saved is completed, without changing any detail it already has.
+ */
+async function storePledge(input: PledgeInput, reference: string, lease: Lease): Promise<IntentItem> {
+  const title = `${reference} ${input.method.toUpperCase()} ${input.currency} ${input.amount}`;
+  const details = {
+    amount: input.amount,
+    currency: input.currency,
+    method: input.method,
+    status: input.method === "swift" ? "issued_instructions" : "pending",
+    reference,
+    network: input.method === "mobile_money" ? "airtel" : "",
+    locale: "en",
+    donor_email: input.donorEmail,
+    donor_name: input.donorName,
+    recurring_cadence: input.cadence,
+    ...(input.method === "mobile_money" ? { merchant_code: merchantCode() } : {}),
+    notes:
+      input.method === "swift" ? "SWIFT instructions issued" : "Airtel Merchant payment initiated (offline)",
+  };
+
+  const existing =
+    (await findIntentByReference(reference)) || (await findInterruptedIntent(title, reference));
+  lease.check();
+  if (!existing) {
+    if (input.donorEmail) enforceLimit("recipient", input.donorEmail.toLowerCase());
+    return createIntent(title, details);
+  }
+
+  const missing = Object.entries(details).filter(([key, value]) => value && !existing.meta?.[key]);
+  if (!missing.length || existing.title?.rendered !== title) return existing;
+  logEvent("interrupted_record_completed", { record: existing.id });
+  return updateIntentMeta(existing.id, Object.fromEntries(missing));
+}
+
+export async function createPledge(input: PledgeInput) {
   if (input.method === "swift") swiftConfig(); // Do not take a pledge we cannot give bank details for.
   const reference = referenceFor(input);
 
-  const { donation, email } = await once(`pledge:${reference}`, async () => {
-    let donation = await findDonation(reference);
-    if (!donation) {
-      if (input.donorEmail) enforceLimit("recipient", input.donorEmail.toLowerCase());
-      const item = await createIntent(
-        `${reference} ${input.method.toUpperCase()} ${input.currency} ${input.amount}`,
-        {
-          amount: input.amount,
-          currency: input.currency,
-          method: input.method,
-          status: input.method === "swift" ? "issued_instructions" : "pending",
-          reference,
-          phone: "",
-          network: input.method === "mobile_money" ? "airtel" : "",
-          locale: "en",
-          client_ip: clientIp,
-          donor_email: input.donorEmail,
-          donor_name: input.donorName,
-          recurring_cadence: input.cadence,
-          ...(input.method === "mobile_money" ? { merchant_code: merchantCode() } : {}),
-          notes:
-            input.method === "swift"
-              ? "SWIFT instructions issued"
-              : "Airtel Merchant payment initiated (offline)",
-        }
-      );
-      donation = toDonation(item);
+  return withLock(`donation:${reference}`, async (lease) => {
+    const donation = toDonation(await storePledge(input, reference, lease));
+    if (
+      donation.amount !== input.amount ||
+      donation.method !== input.method ||
+      donation.donorEmail !== input.donorEmail
+    ) {
+      throw new PublicError(409, "request_conflict", "This request was already used for another donation.");
     }
-    return { donation, email: await deliverInstructions(donation) };
+    return { reference, email: await deliverInstructions(donation, lease) };
   });
-
-  if (
-    donation.amount !== input.amount ||
-    donation.method !== input.method ||
-    donation.donorEmail !== input.donorEmail
-  ) {
-    throw new PublicError(409, "request_conflict", "This request was already used for another donation.");
-  }
-  return { reference, email };
 }
 
 export function resendInstructions(
   reference: string,
   { force = false, expectedEmail }: { force?: boolean; expectedEmail?: unknown } = {}
 ) {
-  return once(`resend:${reference}`, async () => {
-    const donation = await findDonation(reference, { includeLegacy: true });
+  return withLock(`donation:${reference}`, async (lease) => {
+    const donation = await findDonation(reference);
     if (!donation) throw new PublicError(404, "not_found", "No donation record has that reference.");
     if (!donation.donorEmail) {
       throw new PublicError(422, "no_email", "This donation record has no email address.");
@@ -242,9 +271,15 @@ export function resendInstructions(
     if (expectedEmail !== undefined && expectedEmail !== donation.donorEmail) {
       throw new PublicError(409, "email_mismatch", "Instructions only go to the address on the record.");
     }
-    const email = await deliverInstructions(donation, force);
-    if (email === "failed") {
-      throw new PublicError(502, "email_failed", "The email could not be sent.");
+    // If a second staff member asked at the same moment, the first request has just sent it.
+    const email = await deliverInstructions(donation, lease, force && !(lease.waited && donation.emailSent));
+    if (email === "failed") throw new PublicError(502, "email_failed", "The email could not be sent.");
+    if (email === "unconfirmed") {
+      throw new PublicError(
+        409,
+        "email_unconfirmed",
+        "An earlier email may have been delivered. Check with the donor, then send force to try again."
+      );
     }
     return email;
   });
@@ -252,10 +287,19 @@ export function resendInstructions(
 
 const PAYMENT_FIELDS = ["status", "received_ugx", "bank_tx_ref"];
 
-/** Once a donation is marked succeeded, its payment details only change with an explicit correction. */
-export function reconcile(id: number, patch: Record<string, string | number>, allowCorrection: boolean) {
-  const previous = inFlight.get(`reconcile:${id}`) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(async () => {
+type ReconcileOptions = {
+  /** Change the payment details of a donation already marked succeeded. */
+  allowCorrection?: boolean;
+  /** Accept one bank transaction that covers several donations. */
+  allowSharedTransaction?: boolean;
+};
+
+export function reconcile(
+  id: number,
+  patch: Record<string, string | number>,
+  { allowCorrection, allowSharedTransaction }: ReconcileOptions = {}
+) {
+  return withLock(`record:${id}`, async (lease) => {
     const current = await getIntent(id);
     const changed = Object.entries(patch).filter(
       ([key, value]) => String(current.meta?.[key] ?? "") !== String(value)
@@ -272,12 +316,24 @@ export function reconcile(id: number, patch: Record<string, string | number>, al
         "This donation is already marked as succeeded. Send allowCorrection to change it."
       );
     }
-    return { updated: await updateIntentMeta(id, Object.fromEntries(changed)), changed: true };
+    const save = async () => {
+      lease.check();
+      return { updated: await updateIntentMeta(id, Object.fromEntries(changed)), changed: true };
+    };
+
+    const bankReference = changed.find(([key]) => key === "bank_tx_ref")?.[1];
+    if (!bankReference || allowSharedTransaction) return save();
+
+    const digest = createHash("sha256").update(String(bankReference).toLowerCase()).digest("hex");
+    return withLock(`bank:${digest}`, async () => {
+      if ((await findOthersWithBankReference(id, String(bankReference))).length) {
+        throw new PublicError(
+          409,
+          "duplicate_transaction",
+          "Another donation already uses this bank reference. Send allowSharedTransaction if one payment covers both."
+        );
+      }
+      return save();
+    });
   });
-  inFlight.set(`reconcile:${id}`, next);
-  const clear = () => {
-    if (inFlight.get(`reconcile:${id}`) === next) inFlight.delete(`reconcile:${id}`);
-  };
-  next.then(clear, clear);
-  return next;
 }

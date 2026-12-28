@@ -20,7 +20,7 @@ export type Confirmation =
 // English is shown in both languages until these messages have a reviewed Luganda translation.
 const notices = {
   emailFailed:
-    "We recorded your donation, but could not email the instructions. Please download the PDF below and keep your payment reference.",
+    "We recorded your donation, but could not confirm that your instructions were emailed. Please download the PDF below and keep your payment reference.",
   unavailable:
     "We can’t confirm this donation right now because our records are unavailable. Please do not send a payment yet. Keep your reference and try again later, or contact us on WhatsApp.",
   unconfirmedTitle: "We couldn’t confirm your donation",
@@ -74,7 +74,7 @@ function Inner({ confirmation }: { confirmation: Confirmation }) {
   const locale = (pathname.split("/")[1] || "en") as "en" | "lg";
   const t = dict[locale];
 
-  const emailFailed = sp.get("email") === "failed";
+  const emailFailed = ["failed", "unconfirmed"].includes(sp.get("email") || "");
 
   const whatsapp = process.env.NEXT_PUBLIC_ORG_WHATSAPP || "+256 774 381 886";
 

@@ -5,6 +5,7 @@ import { PublicError, errorResponse, readJsonObject } from "@/lib/errors";
 import { DONATION_STATUSES } from "@/lib/wp-intents";
 
 export const runtime = "nodejs";
+export const maxDuration = 60; // Must stay below the lock time in lib/donation-lock.ts
 export const dynamic = "force-dynamic";
 
 const invalid = (field: string) => new PublicError(400, "invalid_input", `The ${field} is not valid.`);
@@ -32,7 +33,11 @@ export async function POST(req: Request) {
     if (body.notes !== undefined) patch.notes = String(body.notes).slice(0, 2000);
     if (!Object.keys(patch).length) throw new PublicError(400, "invalid_input", "There is nothing to update.");
 
-    return NextResponse.json({ ok: true, ...(await reconcile(id, patch, body.allowCorrection === true)) });
+    const result = await reconcile(id, patch, {
+      allowCorrection: body.allowCorrection === true,
+      allowSharedTransaction: body.allowSharedTransaction === true,
+    });
+    return NextResponse.json({ ok: true, ...result });
   } catch (error) {
     return errorResponse(error);
   }
